@@ -1,0 +1,170 @@
+#include "utils.h"
+
+#include "net.h"
+
+#include <stdio.h>
+#include <string.h>
+/**
+ * @brief ip转字符串
+ *
+ * @param ip ip地址
+ * @return char* 生成的字符串
+ */
+char *iptos(uint8_t *ip) {
+    static char output[3 * 4 + 3 + 1];
+    sprintf(output, "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+    return output;
+}
+
+/**
+ * @brief mac转字符串
+ *
+ * @param mac mac地址
+ * @return char* 生成的字符串
+ */
+char *mactos(uint8_t *mac) {
+    static char output[2 * 6 + 5 + 1];
+    sprintf(output, "%02X-%02X-%02X-%02X-%02X-%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return output;
+}
+
+/**
+ * @brief 时间戳转字符串
+ *
+ * @param timestamp 时间戳
+ * @return char* 生成的字符串
+ */
+char *timetos(time_t timestamp) {
+    static char output[20];
+    struct tm *utc_time = gmtime(&timestamp);
+    sprintf(output, "%04d-%02d-%02d %02d:%02d:%02d", utc_time->tm_year + 1900, utc_time->tm_mon + 1, utc_time->tm_mday, utc_time->tm_hour, utc_time->tm_min, utc_time->tm_sec);
+    return output;
+}
+
+/**
+ * @brief ip前缀匹配
+ *
+ * @param ipa 第一个ip
+ * @param ipb 第二个ip
+ * @return uint8_t 两个ip相同的前缀长度
+ */
+uint8_t ip_prefix_match(uint8_t *ipa, uint8_t *ipb) {
+    uint8_t count = 0;
+    for (size_t i = 0; i < 4; i++) {
+        uint8_t flag = ipa[i] ^ ipb[i];
+        for (size_t j = 0; j < 8; j++) {
+            if (flag & (1 << 7))
+                return count;
+            else
+                count++, flag <<= 1;
+        }
+    }
+    return count;
+}
+
+/**
+ * @brief 计算16位校验和
+ *
+ * @param buf 要计算的数据包
+ * @param len 要计算的长度
+ * @return uint16_t 校验和
+ */
+// src/utils.c
+uint16_t checksum16(uint16_t *data, size_t len) {
+    uint32_t sum = 0;
+    
+    // Step1: 按16位分组相加
+    size_t word_count = len / 2;
+    for (size_t i = 0; i < word_count; i++) {
+        sum += data[i];
+    }
+    
+    // Step2: 处理剩余8位
+    if (len % 2) {
+        uint16_t last_byte = 0;
+        // 将最后一个字节作为高8位，低8位补0
+        last_byte = ((uint8_t*)data)[len - 1] << 8;
+        sum += last_byte;
+    }
+    
+    // Step3: 循环处理高16位
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    
+    // Step4: 取反得到校验和
+    return ~(uint16_t)sum;
+}
+
+#pragma pack(1)
+typedef struct peso_hdr {
+    uint8_t src_ip[4];     // 源IP地址
+    uint8_t dst_ip[4];     // 目的IP地址
+    uint8_t placeholder;   // 必须置0,用于填充对齐
+    uint8_t protocol;      // 协议号
+    uint16_t total_len16;  // 整个数据包的长度
+} peso_hdr_t;
+#pragma pack()
+
+/**
+ * @brief 计算传输层协议（如TCP/UDP）的校验和
+ *
+ * @param protocol  传输层协议号（如NET_PROTOCOL_UDP、NET_PROTOCOL_TCP）
+ * @param buf       待计算的数据包缓冲区
+ * @param src_ip    源IP地址
+ * @param dst_ip    目的IP地址
+ * @return uint16_t 计算得到的16位校验和
+ */
+uint16_t transport_checksum(uint8_t protocol, buf_t *buf, uint8_t *src_ip, uint8_t *dst_ip) {
+    // 暂存IP地址（避免被修改）
+    uint8_t src[NET_IP_LEN];
+    uint8_t dst[NET_IP_LEN];
+    memcpy(src, src_ip, NET_IP_LEN);
+    memcpy(dst, dst_ip, NET_IP_LEN);
+    
+    // Step1: 增加UDP伪头部
+    buf_add_header(buf, sizeof(peso_hdr_t));
+    
+    // Step2: 填写UDP伪头部字段
+    peso_hdr_t *ph = (peso_hdr_t *)buf->data;
+    memcpy(ph->src_ip, src, NET_IP_LEN);
+    memcpy(ph->dst_ip, dst, NET_IP_LEN);
+    ph->placeholder = 0;
+    ph->protocol = protocol;
+    ph->total_len16 = swap16(buf->len - sizeof(peso_hdr_t));
+    
+    // Step3: 按16位累加，注意用swap16(*p)把每个16bit当作网络字节序处理
+    uint16_t *p = (uint16_t *)ph;
+    int n = buf->len / 2;
+    uint32_t sum = 0;
+    
+    for (int i = 0; i < n; i++) {
+        sum += swap16(*p);
+        p++;
+    }
+    
+    // 如果长度为奇数，多出的那个字节补到高8位参与计算
+    if (buf->len % 2) {
+        sum += swap16(*p) & 0xFF00;
+    }
+    
+    // Step4: 折叠进位
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    
+    // Step5: 去掉UDP伪头部，还原buf
+    buf_remove_header(buf, sizeof(peso_hdr_t));
+    memcpy(src_ip, src, NET_IP_LEN);
+    memcpy(dst_ip, dst, NET_IP_LEN);
+    
+    // Step6: 取反得到校验和
+    uint16_t result = (uint16_t)(~sum);
+    // 根据RFC，如果计算的校验和为0，应该返回0xFFFF（因为UDP校验和为0表示"未计算"）
+    if (result == 0) {
+        result = 0xFFFF;
+    }
+    
+    // 返回主机字节序的数值，上层自己决定要不要swap16
+    return result;
+}
